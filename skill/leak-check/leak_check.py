@@ -47,7 +47,7 @@ PATTERNS = [
     ("Database URL with password", r"\b((?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|amqp|mssql)://[^\s:/@'\"]+:[^\s@'\"]{3,}@[^\s'\"]+)", 1),
     ("JWT", r"\b(eyJ[A-Za-z0-9_\-]{10,}\.eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,})\b", 1),
     ("Password/secret in config",
-     r"(?i)(?:password|passwd|pwd|secret|api[_\-]?key|access[_\-]?key|auth[_\-]?token|private[_\-]?key|client[_\-]?secret|token)[A-Za-z0-9_\.\-]{0,30}?['\"]?\s*[:=]\s*['\"]?([^\s'\"#,;]{8,200})", 1),
+     r"(?i)(?:password|passwd|pwd|secret|api[_\-]?key|access[_\-]?key|auth[_\-]?token|private[_\-]?key|client[_\-]?secret|token)([A-Za-z0-9_\-]{0,20})['\"]?\s*[:=]\s*['\"]?([^\s'\",;]{8,200})", 2),
 ]
 COMPILED = [(n, re.compile(r), g) for n, r, g in PATTERNS]
 # Cheap first pass: a line can only hold a secret if it has one of these. Skips ~99% of lines fast.
@@ -60,6 +60,26 @@ PLACEHOLDER = re.compile(
     r"(?i)^(x+|\*+|\.+|<.*>|\$\{.*\}|\{\{.*\}\}|%.*%|changeme|change_me|your[_\-]?.*|example.*|.*example|"
     r"dummy.*|test|testing|password|secret|token|placeholder|redacted|none|null|undefined|true|false|"
     r"process\.env.*|os\.environ.*|env\(.*|getenv.*|settings\..*|config\..*|self\..*|import.*|required|optional)$")
+# Generic rule: the KEY NAME must end in the secret word (DB_PASSWORD, OPENAI_API_KEY, bot_token) -
+# not token_expires, tokens_in, password_hash, secret_patterns.
+KEY_OK = re.compile(r"(?i)^[A-Za-z0-9_\.\-]*?(password|passwd|pwd|pass|secret|secret_?key|secret_access_key|api[_\-]?key|apikey|"
+                    r"access[_\-]?key(_id)?|auth[_\-]?token|access[_\-]?token|refresh[_\-]?token|bot[_\-]?token|"
+                    r"private[_\-]?key|client[_\-]?secret|signing[_\-]?key|token)$")
+# ...and the VALUE must look like a secret, not code: no calls, variables, paths, attribute chains or plain words.
+CODE_LIKE = re.compile(r"[()\[\]{}<>$`]|^(\.{0,2}/|~|https?:)|^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)+$|^[A-Za-z_]+$|^[A-Za-z]+_[A-Za-z_]+$|^\d+$")
+PATHLIKE = re.compile(r"^[a-z0-9_.\-]*(/[a-z0-9_.\-]+)+(:\d+)*:?$")
+VARLIKE = re.compile(r"^[A-Z0-9_]+=?$|^[A-Za-z_]+=$")
+PHRASE = re.compile(r"(?i)(change.?me|change.?this|change.?in|replace|your|example|sample|dummy|placeholder|insert|xxx|todo|fixme|here|not.?a.?real|fake)")
+KEY_CHARS = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-")
+
+
+def key_name(text, start):
+    i = start
+    while i > 0 and text[i - 1] in KEY_CHARS:
+        i -= 1
+    return text[i:start]
+
+
 SENSITIVE_NAMES = re.compile(
     r"(?i)(^\.env(\..+)?$|^.*\.pem$|^.*\.key$|^.*\.p12$|^.*\.pfx$|^id_(rsa|dsa|ecdsa|ed25519)$|^credentials(\.json)?$|"
     r"^service[-_]?account.*\.json$|^\.npmrc$|^\.pypirc$|^\.netrc$|^\.git-credentials$|^secrets?\.(json|ya?ml|toml)$)")
@@ -105,7 +125,15 @@ def scan_text(text):
             if not v or v in seen:
                 continue
             if name == "Password/secret in config":
-                if PLACEHOLDER.match(v) or entropy(v) < 3.0 or v.isalpha() or len(set(v)) < 6:
+                key = key_name(text, m.start()) + m.group(0)[:m.start(1) - m.start()] + m.group(1)
+                if not KEY_OK.match(key):
+                    continue
+                if (PLACEHOLDER.match(v) or CODE_LIKE.search(v) or PATHLIKE.match(v) or VARLIKE.match(v)
+                        or PHRASE.search(v) or entropy(v) < 3.0 or len(set(v)) < 6):
+                    continue
+                kinds = sum([any(c.islower() for c in v), any(c.isupper() for c in v), any(c.isdigit() for c in v),
+                             any(not c.isalnum() for c in v)])
+                if kinds < 2:
                     continue
                 if any(v in s or s in v for s in seen):
                     continue
@@ -139,7 +167,7 @@ def scan_ai_logs(F):
         groups.append((base, files))
     total = sum(f.stat().st_size for _, fs in groups for f in fs)
     if total:
-        print(f"  {sum(len(fs) for _, fs in groups)} log files, {total/1e9:.1f} GB (about {max(1, round(total/20e6/60))} min)", file=sys.stderr)
+        print(f"  {sum(len(fs) for _, fs in groups)} log files, {total/1e9:.1f} GB (about {max(1, round(total/10e6/60))} min)", file=sys.stderr)
     done = 0
     for base, files in groups:
         for f in files:
